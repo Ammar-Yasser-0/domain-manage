@@ -20,11 +20,12 @@ export interface RateLimitResult {
 export async function recordLoginAttempt(
   request: Request,
   sessionSecret: Buffer,
+  scope: "login" | "vault" = "login",
 ): Promise<RateLimitResult> {
   const sql = getSql();
   const ipAddress = getClientIp(request);
   const bucketKey = createHmac("sha256", sessionSecret)
-    .update("domainflow-login-ip:")
+    .update(scope === "login" ? "domainflow-login-ip:" : "domainflow-vault-ip:")
     .update(ipAddress)
     .digest("hex");
   const rows = (await sql.query(
@@ -67,7 +68,7 @@ export async function recordLoginAttempt(
       bucketKey,
       LOGIN_RATE_WINDOW_SECONDS,
       LOGIN_RATE_BLOCK_SECONDS,
-      LOGIN_RATE_LIMIT,
+      scope === "vault" ? 5 : LOGIN_RATE_LIMIT,
     ],
   )) as RateLimitRow[];
 

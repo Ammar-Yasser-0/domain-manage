@@ -19,6 +19,7 @@ import type {
   DomainRecord,
   DomainStatus,
 } from "../types/domain";
+import { ActionMenu } from "./ActionMenu";
 import { getDomainDateStatus } from "../lib/domain-date";
 import { filterAndSortDomains, type DomainFilter } from "../lib/domain-list";
 import { formatDate, formatRelativeDays } from "../lib/format";
@@ -322,7 +323,7 @@ function DomainRow({
         <span className="domain-globe">
           <Globe2 size={21} aria-hidden="true" />
         </span>
-        <strong>{domain.domainName}</strong>
+        <span className="domain-identity"><strong>{domain.domainName}</strong>{domain.clientName && <small>{domain.clientName}</small>}</span>
       </td>
       <td data-label="Expiration date">{formatDate(domain.expirationDate)}</td>
       <td
@@ -365,15 +366,13 @@ function DomainRow({
           >
             <History size={17} aria-hidden="true" />
           </button>
-          <button
-            aria-label={"Delete " + domain.domainName}
-            className="icon-button icon-button--danger"
-            onClick={() => onDelete(domain)}
-            title="Delete domain"
-            type="button"
-          >
-            <Trash2 size={16} aria-hidden="true" />
-          </button>
+          <ActionMenu
+            label={domain.domainName}
+            items={[
+              { label: "Edit", icon: Pencil, onSelect: () => onEdit(domain) },
+              { label: "Delete permanently", icon: Trash2, tone: "danger", onSelect: () => onDelete(domain) },
+            ]}
+          />
         </div>
       </td>
     </tr>

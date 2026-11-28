@@ -8,10 +8,13 @@ import {
   readJson,
 } from "../src/server/http.js";
 import { withAuthenticatedApi } from "../src/server/auth.js";
+import { isUuid } from "../src/lib/uuid.js";
 
 async function handler(request: Request): Promise<Response> {
   if (request.method === "GET") {
-    const items = await listDomains();
+    const clientId = new URL(request.url).searchParams.get("clientId") ?? undefined;
+    if (clientId && !isUuid(clientId)) throw new ApiError(422, "VALIDATION_ERROR", "Choose a valid client.");
+    const items = await listDomains(clientId);
     return jsonResponse({ items, today: getCairoToday() });
   }
 
@@ -28,6 +31,7 @@ async function handler(request: Request): Promise<Response> {
       await createDomain(
         result.value.domainName,
         result.value.expirationDate,
+        result.value.clientId ?? null,
       ),
       201,
     );

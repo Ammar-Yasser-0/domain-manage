@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -21,12 +21,18 @@ import {
   logout,
   renewDomain,
   updateDomain,
+  getClients,
+  getVaultStatus,
+  unlockVault,
+  lockVault,
+  recordVaultActivity,
 } from "./lib/api";
 import { getCairoToday } from "./lib/domain-date";
 import { countDomains, type DomainFilter } from "./lib/domain-list";
 import { formatDate } from "./lib/format";
 import type {
   DateOnly,
+  DomainDeletionPlan,
   DomainInput,
   DomainRecord,
 } from "./types/domain";
@@ -38,6 +44,12 @@ import { LoginPage } from "./components/LoginPage";
 import { RenewalDialog } from "./components/RenewalDialog";
 import { StatCard } from "./components/StatCard";
 import { Toast, type ToastMessage } from "./components/Toast";
+import { ClientManager } from "./components/ClientManager";
+import { CredentialManager } from "./components/CredentialManager";
+import { VaultUnlockDialog } from "./components/VaultUnlockDialog";
+import type { ClientRecord } from "./types/client";
+
+type MainView = "domains" | "clients" | "credentials";
 
 type DialogState =
   | { type: "form"; mode: "add" }
@@ -61,6 +73,16 @@ export default function App() {
   const [filter, setFilter] = useState<DomainFilter>("all");
   const [dialog, setDialog] = useState<DialogState>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [view, setView] = useState<MainView>("domains");
+  const [clients, setClients] = useState<ClientRecord[]>([]);
+  const [vaultConfigured, setVaultConfigured] = useState(false);
+  const [vaultUnlocked, setVaultUnlocked] = useState(false);
+  const [vaultUnlockOpen, setVaultUnlockOpen] = useState(false);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [initialCredentialClientId, setInitialCredentialClientId] = useState<string | undefined>();
+  const lastVaultActivity = useRef(Date.now());
+  const lastVaultPing = useRef(0);
+  const securityChannel = useRef<BroadcastChannel | null>(null);
 
   const loadDomains = useCallback(async (showLoading: boolean) => {
     if (showLoading) {
@@ -86,6 +108,73 @@ export default function App() {
         setLoading(false);
       }
     }
+  }, []);
+
+  const loadClients = useCallback(async () => {
+    try {
+      const response = await getClients({ archived: "all" });
+      setClients(response.items);
+    } catch {
+      setClients([]);
+    }
+  }, []);
+
+  const handleVaultLock = useCallback(async () => {
+    if (!vaultUnlocked) return;
+    setVaultBusy(true);
+    try {
+      await lockVault();
+    } catch (error) {
+      setToast({
+        kind: "error",
+        text: error instanceof Error ? error.message : "The vault lock could not be confirmed.",
+      });
+    } finally {
+      setVaultUnlocked(false);
+      window.dispatchEvent(new CustomEvent("domainflow:vault-locked"));
+      setVaultBusy(false);
+    }
+  }, [vaultUnlocked]);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === "undefined") return;
+
+    const channel = new BroadcastChannel("domainflow-security");
+    securityChannel.current = channel;
+
+    const relayVaultLock = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.fromBroadcast) return;
+      channel.postMessage({ type: "vault-locked" });
+    };
+    const relaySessionExpiry = (event: Event) => {
+      if (event instanceof CustomEvent && event.detail?.fromBroadcast) return;
+      channel.postMessage({ type: "auth-expired" });
+    };
+    const receiveSecuritySignal = (event: MessageEvent<unknown>) => {
+      if (typeof event.data !== "object" || event.data === null || !("type" in event.data)) return;
+      const type = (event.data as { type?: unknown }).type;
+      if (type === "vault-locked") {
+        window.dispatchEvent(new CustomEvent("domainflow:vault-locked", { detail: { fromBroadcast: true } }));
+      } else if (type === "auth-expired") {
+        window.dispatchEvent(new CustomEvent("domainflow:auth-expired", { detail: { fromBroadcast: true } }));
+      } else if (type === "logout") {
+        window.dispatchEvent(new CustomEvent("domainflow:auth-expired", {
+          detail: { fromBroadcast: true, reason: "logout" },
+        }));
+      }
+    };
+
+    window.addEventListener("domainflow:vault-locked", relayVaultLock);
+    window.addEventListener("domainflow:auth-expired", relaySessionExpiry);
+    channel.addEventListener("message", receiveSecuritySignal);
+
+    return () => {
+      window.removeEventListener("domainflow:vault-locked", relayVaultLock);
+      window.removeEventListener("domainflow:auth-expired", relaySessionExpiry);
+      channel.removeEventListener("message", receiveSecuritySignal);
+      channel.close();
+      if (securityChannel.current === channel) securityChannel.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -119,22 +208,95 @@ export default function App() {
   useEffect(() => {
     if (authState === "authenticated") {
       void loadDomains(true);
+      void loadClients();
+      void getVaultStatus().then((status) => {
+        setVaultConfigured(status.configured);
+        setVaultUnlocked(status.unlocked);
+        lastVaultActivity.current = Date.now();
+      }).catch(() => {
+        setVaultConfigured(false);
+        setVaultUnlocked(false);
+      });
     }
-  }, [authState, loadDomains]);
+  }, [authState, loadDomains, loadClients]);
 
   useEffect(() => {
-    function handleExpiredSession() {
+    window.scrollTo(0, 0);
+  }, [view]);
+
+  useEffect(() => {
+    function handleExpiredSession(event: Event) {
+      const reason = event instanceof CustomEvent ? event.detail?.reason : undefined;
+      window.dispatchEvent(new CustomEvent("domainflow:vault-locked", { detail: { fromBroadcast: true } }));
       setAuthState("unauthenticated");
       setDomains([]);
+      setClients([]);
       setDialog(null);
       setHasLoaded(false);
-      setLoginNotice("Your session expired. Sign in again to continue.");
+      setLoginNotice(reason === "logout" ? "" : "Your session expired. Sign in again to continue.");
       setToast(null);
+      setVaultUnlocked(false);
     }
 
     window.addEventListener("domainflow:auth-expired", handleExpiredSession);
     return () => window.removeEventListener("domainflow:auth-expired", handleExpiredSession);
   }, []);
+
+  useEffect(() => {
+    function showDomains() { setView("domains"); }
+    function lockOnUnauthorized() { setVaultUnlocked(false); }
+    window.addEventListener("domainflow:show-domains", showDomains);
+    window.addEventListener("domainflow:vault-locked", lockOnUnauthorized);
+    return () => {
+      window.removeEventListener("domainflow:show-domains", showDomains);
+      window.removeEventListener("domainflow:vault-locked", lockOnUnauthorized);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!vaultUnlocked || authState !== "authenticated") return;
+    let lockTimer = 0;
+    let pingBusy = false;
+    const idleLimit = 10 * 60 * 1000;
+    const lockForIdle = () => {
+      if (Date.now() - lastVaultActivity.current >= idleLimit) void handleVaultLock();
+      else scheduleLock();
+    };
+    const scheduleLock = () => {
+      window.clearTimeout(lockTimer);
+      lockTimer = window.setTimeout(lockForIdle, idleLimit - (Date.now() - lastVaultActivity.current));
+    };
+    const recordActivity = () => {
+      lastVaultActivity.current = Date.now();
+      scheduleLock();
+      if (!pingBusy && Date.now() - lastVaultPing.current >= 60_000) {
+        pingBusy = true;
+        lastVaultPing.current = Date.now();
+        void recordVaultActivity().catch((error: unknown) => {
+          if ((error as { status?: number }).status === 423) {
+            setVaultUnlocked(false);
+            window.dispatchEvent(new CustomEvent("domainflow:vault-locked"));
+          }
+        }).finally(() => { pingBusy = false; });
+      }
+    };
+    const checkAfterFocus = () => {
+      if (Date.now() - lastVaultActivity.current >= idleLimit) void handleVaultLock();
+      else scheduleLock();
+    };
+    scheduleLock();
+    window.addEventListener("pointerdown", recordActivity);
+    window.addEventListener("keydown", recordActivity);
+    window.addEventListener("touchstart", recordActivity);
+    window.addEventListener("focus", checkAfterFocus);
+    return () => {
+      window.clearTimeout(lockTimer);
+      window.removeEventListener("pointerdown", recordActivity);
+      window.removeEventListener("keydown", recordActivity);
+      window.removeEventListener("touchstart", recordActivity);
+      window.removeEventListener("focus", checkAfterFocus);
+    };
+  }, [vaultUnlocked, authState, handleVaultLock]);
 
   useEffect(() => {
     if (authState !== "authenticated") {
@@ -194,6 +356,7 @@ export default function App() {
     }
 
     void loadDomains(false);
+    void loadClients();
   }
 
   async function handleRenewDomain(years: number) {
@@ -218,19 +381,20 @@ export default function App() {
     void loadDomains(false);
   }
 
-  async function handleDeleteDomain() {
+  async function handleDeleteDomain(plan: DomainDeletionPlan) {
     if (!dialog || dialog.type !== "delete") {
       return;
     }
 
     const domainName = dialog.domain.domainName;
-    await deleteDomain(dialog.domain.id);
+    await deleteDomain(dialog.domain.id, plan);
     setDomains((current) =>
       current.filter((domain) => domain.id !== dialog.domain.id),
     );
     setDialog(null);
-    setToast({ kind: "success", text: domainName + " was deleted." });
+    setToast({ kind: "success", text: domainName + " was permanently deleted." });
     void loadDomains(false);
+    void loadClients();
   }
 
   function selectFilter(nextFilter: DomainFilter) {
@@ -242,7 +406,19 @@ export default function App() {
     setLoginNotice("");
     setDomains([]);
     setHasLoaded(false);
+    setVaultUnlocked(false);
+    setView("domains");
     setAuthState("authenticated");
+  }
+
+  async function handleVaultUnlock(password: string) {
+    if (!vaultConfigured) throw new Error("Vault environment settings are not configured yet.");
+    await unlockVault(password);
+    lastVaultActivity.current = Date.now();
+    lastVaultPing.current = Date.now();
+    setVaultUnlocked(true);
+    setVaultUnlockOpen(false);
+    window.dispatchEvent(new CustomEvent("domainflow:vault-unlocked"));
   }
 
   async function handleLogout() {
@@ -254,11 +430,16 @@ export default function App() {
 
     try {
       await logout();
+      securityChannel.current?.postMessage({ type: "logout" });
+      window.dispatchEvent(new CustomEvent("domainflow:vault-locked"));
       setDomains([]);
+      setClients([]);
       setHasLoaded(false);
       setDialog(null);
       setToast(null);
       setLoginNotice("");
+      setVaultUnlocked(false);
+      setView("domains");
       setAuthState("unauthenticated");
     } catch (error) {
       setToast({
@@ -324,9 +505,38 @@ export default function App() {
             <strong>DomainFlow</strong>
           </a>
           <span aria-hidden="true" className="brand-divider" />
-          <span className="product-label">Domain Renewal Manager</span>
-
+          <span className="product-label">Client and Domain Manager</span>
+          <nav aria-label="Main navigation" className="primary-nav">
+            {(["domains", "clients", "credentials"] as const).map((item) => (
+              <button
+                aria-current={view === item ? "page" : undefined}
+                className={view === item ? "is-selected" : ""}
+                key={item}
+                onClick={() => {
+                  if (item === "credentials") setInitialCredentialClientId(undefined);
+                  setDialog(null);
+                  setView(item);
+                }}
+                type="button"
+              >
+                {item === "domains" ? "Domains" : item === "clients" ? "Clients" : "Credentials"}
+              </button>
+            ))}
+          </nav>
           <div className="topbar-spacer" />
+          {vaultConfigured && (
+            <button
+              aria-label={vaultUnlocked ? "Lock credential vault" : "Unlock credential vault"}
+              className={"vault-topbar-button " + (vaultUnlocked ? "is-unlocked" : "")}
+              disabled={vaultBusy}
+              onClick={() => vaultUnlocked ? void handleVaultLock() : setVaultUnlockOpen(true)}
+              title={vaultUnlocked ? "Lock vault" : "Unlock vault"}
+              type="button"
+            >
+              <LockKeyhole size={15} aria-hidden="true" />
+              <span>{vaultUnlocked ? "Lock vault" : "Unlock vault"}</span>
+            </button>
+          )}
           <div aria-label="Private workspace" className="workspace-badge">
             <LockKeyhole size={17} aria-hidden="true" />
             <span>Private workspace</span>
@@ -352,6 +562,7 @@ export default function App() {
       </header>
 
       <main className="dashboard-main mx-auto w-full max-w-[1440px] px-4 sm:px-6 lg:px-8">
+        {view === "domains" && <>
         <section aria-labelledby="page-title" className="page-heading">
           <div className="page-heading-copy">
             <p className="eyebrow">Overview</p>
@@ -432,17 +643,47 @@ export default function App() {
           </span>
           <span>Dates are evaluated in Africa/Cairo.</span>
         </footer>
+        </>}
+        {view === "clients" && (
+          <ClientManager
+            onClientsChanged={() => { void loadClients(); void loadDomains(false); }}
+            onOpenCredentials={(clientId) => {
+              setInitialCredentialClientId(clientId);
+              setView("credentials");
+            }}
+            onRequestUnlock={() => {
+              if (vaultConfigured) setVaultUnlockOpen(true);
+              else setToast({ kind: "error", text: "Vault settings are not configured yet." });
+            }}
+            vaultUnlocked={vaultUnlocked}
+          />
+        )}
+        {view === "credentials" && (
+          <CredentialManager
+            clients={clients}
+            domains={domains}
+            initialClientId={initialCredentialClientId}
+            onRequestUnlock={() => {
+              if (vaultConfigured) setVaultUnlockOpen(true);
+              else setToast({ kind: "error", text: "Vault settings are not configured yet." });
+            }}
+            onRecordsChanged={() => { void loadClients(); void loadDomains(false); }}
+            vaultConfigured={vaultConfigured}
+            vaultUnlocked={vaultUnlocked}
+          />
+        )}
       </main>
 
-      {dialog?.type === "form" && (
+      {view === "domains" && dialog?.type === "form" && (
         <DomainFormDialog
+          clients={clients}
           domain={dialog.mode === "edit" ? dialog.domain : undefined}
           mode={dialog.mode}
           onClose={() => setDialog(null)}
           onSubmit={handleSaveDomain}
         />
       )}
-      {dialog?.type === "renew" && (
+      {view === "domains" && dialog?.type === "renew" && (
         <RenewalDialog
           domain={dialog.domain}
           onClose={() => setDialog(null)}
@@ -450,19 +691,29 @@ export default function App() {
           onSubmit={handleRenewDomain}
         />
       )}
-      {dialog?.type === "delete" && (
+      {view === "domains" && dialog?.type === "delete" && (
         <DeleteDomainDialog
           domain={dialog.domain}
+          vaultUnlocked={vaultUnlocked}
+          onRequestUnlock={() => {
+            if (vaultConfigured) setVaultUnlockOpen(true);
+            else setToast({ kind: "error", text: "Vault settings are not configured yet." });
+          }}
           onClose={() => setDialog(null)}
           onConfirm={handleDeleteDomain}
         />
       )}
-      {dialog?.type === "history" && (
+      {view === "domains" && dialog?.type === "history" && (
         <HistoryDialog
           domain={dialog.domain}
           onClose={() => setDialog(null)}
         />
       )}
+      <VaultUnlockDialog
+        open={vaultUnlockOpen}
+        onClose={() => setVaultUnlockOpen(false)}
+        onUnlock={handleVaultUnlock}
+      />
       {toast && <Toast message={toast} onClose={() => setToast(null)} />}
     </div>
   );

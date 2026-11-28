@@ -5,8 +5,10 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import { ApiError, withApiErrors } from "./http.js";
+import { assertVaultSessionActive, touchVaultSession } from "./vault-sessions.js";
 
 export const SESSION_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
+export const VAULT_SESSION_LIFETIME_SECONDS = 10 * 60;
 
 const SCRYPT_N = 32_768;
 const SCRYPT_R = 8;
@@ -27,11 +29,24 @@ export interface AuthConfiguration {
   sessionSecret: Buffer;
 }
 
+export interface VaultAuthenticationConfiguration {
+  passwordHash: PasswordHash;
+  sessionSecret: Buffer;
+}
+
 interface SessionPayload {
   v: 1;
   sub: "domainflow";
   iat: number;
   exp: number;
+}
+
+interface VaultSessionPayload {
+  v: 1;
+  sub: "domainflow-vault";
+  iat: number;
+  exp: number;
+  jti: string;
 }
 
 export function getAuthConfiguration(): AuthConfiguration {
@@ -55,9 +70,35 @@ export function getAuthConfiguration(): AuthConfiguration {
   return { passwordHash, sessionSecret };
 }
 
+export function getVaultAuthenticationConfiguration(): VaultAuthenticationConfiguration {
+  const encodedPasswordHash = process.env.VAULT_PASSWORD_HASH;
+  const encodedSessionSecret = process.env.VAULT_SESSION_SECRET;
+  const passwordHash = encodedPasswordHash ? parsePasswordHash(encodedPasswordHash) : null;
+  const sessionSecret = encodedSessionSecret ? parseSessionSecret(encodedSessionSecret) : null;
+
+  if (!passwordHash || !sessionSecret) {
+    throw new ApiError(
+      503,
+      "VAULT_NOT_CONFIGURED",
+      "Vault authentication is not configured yet.",
+    );
+  }
+
+  return { passwordHash, sessionSecret };
+}
+
 export function hasAuthConfiguration(): boolean {
   try {
     getAuthConfiguration();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasVaultAuthenticationConfiguration(): boolean {
+  try {
+    getVaultAuthenticationConfiguration();
     return true;
   } catch {
     return false;
@@ -97,6 +138,13 @@ export async function verifyPassword(
   const candidate = await deriveScryptKey(passwordBytes, passwordHash.salt);
 
   return timingSafeEqual(candidate, passwordHash.derivedKey);
+}
+
+export async function verifyVaultPassword(
+  password: string,
+  configuration = getVaultAuthenticationConfiguration(),
+): Promise<boolean> {
+  return verifyPassword(password, configuration.passwordHash);
 }
 
 export function createSessionToken(
@@ -171,6 +219,108 @@ export function verifySessionToken(
   );
 }
 
+export function createVaultSessionToken(
+  sessionSecret: Buffer,
+  now = Date.now(),
+  sessionId = randomBytes(16).toString("base64url"),
+): string {
+  const issuedAt = Math.floor(now / 1000);
+  const payload: VaultSessionPayload = {
+    v: 1,
+    sub: "domainflow-vault",
+    iat: issuedAt,
+    exp: issuedAt + VAULT_SESSION_LIFETIME_SECONDS,
+    jti: sessionId,
+  };
+  const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = signPayload(encodedPayload, sessionSecret).toString("base64url");
+  return encodedPayload + "." + signature;
+}
+
+export function getVaultSessionId(token: string | null, sessionSecret: Buffer): string | null {
+  if (!token || !verifyVaultSessionToken(token, sessionSecret)) return null;
+  const payload = JSON.parse(Buffer.from(token.split(".")[0], "base64url").toString("utf8")) as VaultSessionPayload;
+  return payload.jti;
+}
+
+export function verifyVaultSessionToken(
+  token: string | null,
+  sessionSecret: Buffer,
+  now = Date.now(),
+): boolean {
+  if (!token || token.length > 512) return false;
+  const parts = token.split(".");
+  if (parts.length !== 2 || !isBase64Url(parts[0]) || !isBase64Url(parts[1])) {
+    return false;
+  }
+
+  const suppliedSignature = Buffer.from(parts[1], "base64url");
+  const expectedSignature = signPayload(parts[0], sessionSecret);
+  if (
+    suppliedSignature.byteLength !== expectedSignature.byteLength ||
+    !timingSafeEqual(suppliedSignature, expectedSignature)
+  ) {
+    return false;
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as unknown;
+  } catch {
+    return false;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return false;
+  }
+
+  const candidate = payload as Partial<VaultSessionPayload>;
+  const nowSeconds = Math.floor(now / 1000);
+  return (
+    candidate.v === 1 &&
+    candidate.sub === "domainflow-vault" &&
+    typeof candidate.jti === "string" &&
+    /^[A-Za-z0-9_-]{22}$/.test(candidate.jti) &&
+    Number.isSafeInteger(candidate.iat) &&
+    Number.isSafeInteger(candidate.exp) &&
+    candidate.exp! - candidate.iat! === VAULT_SESSION_LIFETIME_SECONDS &&
+    candidate.iat! <= nowSeconds + CLOCK_SKEW_SECONDS &&
+    candidate.exp! > nowSeconds
+  );
+}
+
+export function getVaultSessionCookieName(): string {
+  return process.env.NODE_ENV === "production" || process.env.VERCEL === "1"
+    ? "__Host-domainflow_vault"
+    : "domainflow_vault";
+}
+
+export function getVaultSessionCookie(request: Request): string | null {
+  return getCookieValue(request, getVaultSessionCookieName());
+}
+
+export function vaultSessionCookie(token: string): string {
+  return [
+    getVaultSessionCookieName() + "=" + token,
+    "Path=/",
+    "Max-Age=" + VAULT_SESSION_LIFETIME_SECONDS,
+    "HttpOnly",
+    "SameSite=Strict",
+    ...(usesSecureCookie() ? ["Secure"] : []),
+  ].join("; ");
+}
+
+export function clearVaultSessionCookie(): string {
+  return [
+    getVaultSessionCookieName() + "=",
+    "Path=/",
+    "Max-Age=0",
+    "Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+    "HttpOnly",
+    "SameSite=Strict",
+    ...(usesSecureCookie() ? ["Secure"] : []),
+  ].join("; ");
+}
+
 export function getSessionCookieName(): string {
   return process.env.NODE_ENV === "production" || process.env.VERCEL === "1"
     ? "__Host-domainflow_session"
@@ -178,13 +328,15 @@ export function getSessionCookieName(): string {
 }
 
 export function getSessionCookie(request: Request): string | null {
+  return getCookieValue(request, getSessionCookieName());
+}
+
+function getCookieValue(request: Request, name: string): string | null {
   const cookieHeader = request.headers.get("cookie");
 
   if (!cookieHeader) {
     return null;
   }
-
-  const name = getSessionCookieName();
 
   for (const cookie of cookieHeader.split(";")) {
     const separator = cookie.indexOf("=");
@@ -258,6 +410,35 @@ export function withAuthenticatedApi(
 
     return handler(request);
   });
+}
+
+export function withVaultAuthenticatedApi(
+  handler: (request: Request) => Promise<Response>,
+  stateChangingMethods: string[] = [],
+): (request: Request) => Promise<Response> {
+  return withAuthenticatedApi(async (request) => {
+    const configuration = getVaultAuthenticationConfiguration();
+    const token = getVaultSessionCookie(request);
+    if (!verifyVaultSessionToken(token, configuration.sessionSecret)) {
+      throw new ApiError(423, "VAULT_LOCKED", "Unlock the vault to continue.");
+    }
+    const sessionId = getVaultSessionId(token, configuration.sessionSecret);
+    if (!sessionId) throw new ApiError(423, "VAULT_LOCKED", "Unlock the vault to continue.");
+    await assertVaultSessionActive(sessionId, configuration.sessionSecret);
+
+    const response = await handler(request);
+    await touchVaultSession(sessionId, configuration.sessionSecret);
+    const headers = new Headers(response.headers);
+    headers.append(
+      "Set-Cookie",
+      vaultSessionCookie(createVaultSessionToken(configuration.sessionSecret, Date.now(), sessionId)),
+    );
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }, stateChangingMethods);
 }
 
 function parsePasswordHash(value: string): PasswordHash | null {

@@ -5,6 +5,7 @@ export type DomainStatus = "active" | "expiring-soon" | "expired";
 export interface DomainInput {
   domainName: string;
   expirationDate: string;
+  clientId?: string | null;
 }
 
 export interface DomainRecord {
@@ -13,6 +14,16 @@ export interface DomainRecord {
   expirationDate: DateOnly;
   createdAt: string;
   updatedAt: string;
+  clientId?: string | null;
+  clientName?: string | null;
+  credentialCount: number;
+  renewalHistoryCount: number;
+}
+
+export interface DomainDeletionPlan {
+  deleteCredentials: boolean;
+  expectedCredentialCount: number;
+  expectedRenewalHistoryCount: number;
 }
 
 export interface RenewalRecord {

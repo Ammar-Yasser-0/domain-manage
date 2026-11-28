@@ -5,7 +5,7 @@ interface ModalProps {
   open: boolean;
   onClose: () => void;
   titleId: string;
-  placement?: "center" | "renewal";
+  placement?: "center" | "renewal" | "wide";
 }
 
 export function Modal({

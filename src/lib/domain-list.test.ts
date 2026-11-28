@@ -61,5 +61,7 @@ function makeDomain(domainName: string, expirationDate: string): DomainRecord {
     expirationDate,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
+    credentialCount: 0,
+    renewalHistoryCount: 0,
   };
 }

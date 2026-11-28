@@ -1,5 +1,6 @@
 import type {
   DomainMutationResponse,
+  DomainDeletionPlan,
   DomainRecord,
   RenewalMutationResponse,
   RenewalRecord,
@@ -13,6 +14,10 @@ interface DbDomain {
   expiration_date: string | Date;
   created_at: string | Date;
   updated_at: string | Date;
+  client_id?: string | null;
+  client_name?: string | null;
+  credential_count?: number | string;
+  renewal_history_count?: number | string;
 }
 
 interface DbRenewal {
@@ -33,10 +38,16 @@ interface DbRenewalMutation extends DbDomain {
   renewed_at: string | Date;
 }
 
-export async function listDomains(): Promise<DomainRecord[]> {
+export async function listDomains(clientId?: string): Promise<DomainRecord[]> {
+  const filter = clientId ? " WHERE d.client_id = $1::uuid" : "";
   const rows = (await getSql().query(
-    "SELECT id, domain_name, expiration_date, created_at, updated_at " +
-      "FROM domains ORDER BY expiration_date ASC, domain_name ASC",
+    "SELECT d.id, d.domain_name, d.expiration_date, d.created_at, d.updated_at, " +
+      "d.client_id, c.name AS client_name, " +
+      "(SELECT count(*) FROM credentials cr WHERE cr.domain_id = d.id) AS credential_count, " +
+      "(SELECT count(*) FROM renewal_history rh WHERE rh.domain_id = d.id) AS renewal_history_count " +
+      "FROM domains d LEFT JOIN clients c ON c.id = d.client_id " +
+      filter + " ORDER BY d.expiration_date ASC, d.domain_name ASC",
+    clientId ? [clientId] : [],
   )) as DbDomain[];
 
   return rows.map(toDomain);
@@ -45,13 +56,15 @@ export async function listDomains(): Promise<DomainRecord[]> {
 export async function createDomain(
   domainName: string,
   expirationDate: string,
+  clientId: string | null = null,
 ): Promise<DomainMutationResponse> {
+  await assertClientAssignment(clientId);
   try {
     const rows = (await getSql().query(
-      "INSERT INTO domains (domain_name, expiration_date) " +
-        "VALUES ($1, $2::date) " +
-        "RETURNING id, domain_name, expiration_date, created_at, updated_at",
-      [domainName, expirationDate],
+      "INSERT INTO domains (domain_name, expiration_date, client_id) " +
+        "VALUES ($1, $2::date, $3::uuid) " +
+        "RETURNING id, domain_name, expiration_date, created_at, updated_at, client_id",
+      [domainName, expirationDate, clientId],
     )) as DbDomain[];
 
     return { item: toDomain(rows[0]) };
@@ -64,13 +77,20 @@ export async function updateDomain(
   id: string,
   domainName: string,
   expirationDate: string,
+  clientId?: string | null,
 ): Promise<DomainMutationResponse> {
+  if (clientId !== undefined) await assertClientAssignment(clientId, id);
   try {
+    const assignment = clientId === undefined
+      ? "domain_name = $2, expiration_date = $3::date, updated_at = now()"
+      : "domain_name = $2, expiration_date = $3::date, client_id = $4::uuid, updated_at = now()";
+    const parameters = clientId === undefined
+      ? [id, domainName, expirationDate]
+      : [id, domainName, expirationDate, clientId];
     const rows = (await getSql().query(
-      "UPDATE domains SET domain_name = $2, expiration_date = $3::date, " +
-        "updated_at = now() WHERE id = $1::uuid " +
-        "RETURNING id, domain_name, expiration_date, created_at, updated_at",
-      [id, domainName, expirationDate],
+      "UPDATE domains SET " + assignment + " WHERE id = $1::uuid " +
+        "RETURNING id, domain_name, expiration_date, created_at, updated_at, client_id",
+      parameters,
     )) as DbDomain[];
 
     if (rows.length === 0) {
@@ -87,14 +107,45 @@ export async function updateDomain(
   }
 }
 
-export async function deleteDomain(id: string): Promise<void> {
-  const rows = (await getSql().query(
-    "DELETE FROM domains WHERE id = $1::uuid RETURNING id",
-    [id],
-  )) as Array<{ id: string }>;
+export async function permanentlyDeleteDomain(id: string, plan: DomainDeletionPlan): Promise<void> {
+  const sql = getSql();
+  const queries = [
+    sql.query("SELECT id FROM domains WHERE id = $1::uuid FOR UPDATE", [id]),
+    sql.query("SELECT id FROM credentials WHERE domain_id = $1::uuid FOR UPDATE", [id]),
+    sql.query("SELECT id FROM renewal_history WHERE domain_id = $1::uuid FOR UPDATE", [id]),
+    sql.query(
+      "SELECT 1 / CASE WHEN " +
+        "(SELECT count(*) FROM domains WHERE id = $1::uuid) = 1 " +
+        "AND (SELECT count(*) FROM credentials WHERE domain_id = $1::uuid) = $2::integer " +
+        "AND (SELECT count(*) FROM renewal_history WHERE domain_id = $1::uuid) = $3::integer " +
+        "THEN 1 ELSE 0 END AS snapshot_valid",
+      [id, plan.expectedCredentialCount, plan.expectedRenewalHistoryCount],
+    ),
+  ];
 
-  if (rows.length === 0) {
-    throw new ApiError(404, "DOMAIN_NOT_FOUND", "This domain no longer exists.");
+  if (plan.deleteCredentials) {
+    queries.push(sql.query("DELETE FROM credentials WHERE domain_id = $1::uuid RETURNING id", [id]));
+  }
+  queries.push(sql.query("DELETE FROM domains WHERE id = $1::uuid RETURNING id", [id]));
+
+  try {
+    const results = await sql.transaction(queries);
+    const domainLockRows = results[0] as Array<{ id: string }>;
+    if (!domainLockRows?.some((row) => row.id === id)) {
+      throw new ApiError(404, "DOMAIN_NOT_FOUND", "This domain no longer exists.");
+    }
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    const code = databaseErrorCode(error);
+    if (code === "22012") {
+      const existing = await sql.query("SELECT id FROM domains WHERE id = $1::uuid", [id]) as Array<{ id: string }>;
+      if (!existing[0]) throw new ApiError(404, "DOMAIN_NOT_FOUND", "This domain no longer exists.");
+      throw new ApiError(409, "DOMAIN_DEPENDENCIES_CHANGED", "Associated records changed. Reload and review the deletion details.");
+    }
+    if (code === "23503" || code === "40P01") {
+      throw new ApiError(409, "DOMAIN_DEPENDENCIES_CHANGED", "Associated records changed. Reload and review the deletion details.");
+    }
+    throw error;
   }
 }
 
@@ -171,7 +222,32 @@ export function toDomain(row: DbDomain): DomainRecord {
     expirationDate: toDateOnly(row.expiration_date),
     createdAt: toIsoTimestamp(row.created_at),
     updatedAt: toIsoTimestamp(row.updated_at),
+    clientId: row.client_id ?? null,
+    clientName: row.client_name ?? null,
+    credentialCount: Number(row.credential_count ?? 0),
+    renewalHistoryCount: Number(row.renewal_history_count ?? 0),
   };
+}
+
+function databaseErrorCode(error: unknown): string {
+  return typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+}
+
+async function assertClientAssignment(clientId: string | null, existingDomainId?: string): Promise<void> {
+  if (clientId === null) return;
+  const rows = (await getSql().query(
+    "SELECT id FROM clients WHERE id = $1::uuid AND archived_at IS NULL",
+    [clientId],
+  )) as Array<{ id: string }>;
+  if (rows[0]) return;
+  if (existingDomainId) {
+    const currentAssignment = (await getSql().query(
+      "SELECT id FROM domains WHERE id = $1::uuid AND client_id = $2::uuid",
+      [existingDomainId, clientId],
+    )) as Array<{ id: string }>;
+    if (currentAssignment[0]) return;
+  }
+  throw new ApiError(422, "INVALID_CLIENT", "Choose an active client.");
 }
 
 function toDateOnly(value: string | Date): string {
@@ -201,7 +277,7 @@ function throwDatabaseConflict(error: unknown): never {
 
 const RENEW_DOMAIN_SQL = [
   "WITH current_domain AS MATERIALIZED (",
-  "  SELECT id, expiration_date FROM domains WHERE id = $1::uuid FOR UPDATE",
+  "  SELECT id, expiration_date, client_id FROM domains WHERE id = $1::uuid FOR UPDATE",
   "), updated AS (",
   "  UPDATE domains AS d",
   "  SET expiration_date = (current_domain.expiration_date +",
@@ -211,7 +287,7 @@ const RENEW_DOMAIN_SQL = [
   "    (current_domain.expiration_date + make_interval(years => $2::integer))::date",
   "      <= DATE '9999-12-31'",
   "  RETURNING d.id, d.domain_name, d.expiration_date, d.created_at,",
-  "    d.updated_at",
+  "    d.updated_at, d.client_id",
   "), history AS (",
   "  INSERT INTO renewal_history",
   "    (domain_id, previous_expiration_date, renewed_expiration_date, renewal_years)",
@@ -222,8 +298,9 @@ const RENEW_DOMAIN_SQL = [
   "    renewed_expiration_date, renewal_years, renewed_at",
   ")",
   "SELECT updated.id, updated.domain_name, updated.expiration_date,",
-  "  updated.created_at, updated.updated_at, history.id AS renewal_id,",
+  "  updated.created_at, updated.updated_at, updated.client_id, c.name AS client_name, history.id AS renewal_id,",
   "  history.domain_id, history.previous_expiration_date,",
   "  history.renewed_expiration_date, history.renewal_years, history.renewed_at",
   "FROM updated JOIN history ON history.domain_id = updated.id",
+  "LEFT JOIN clients c ON c.id = updated.client_id",
 ].join("\n");

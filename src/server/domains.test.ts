@@ -1,16 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./http";
-import { createDomain, renewDomain } from "./domains";
+import { createDomain, permanentlyDeleteDomain, renewDomain, updateDomain } from "./domains";
 
-const { databaseQuery } = vi.hoisted(() => ({ databaseQuery: vi.fn() }));
+const { databaseQuery, databaseTransaction } = vi.hoisted(() => ({ databaseQuery: vi.fn(), databaseTransaction: vi.fn() }));
 
 vi.mock("./db", () => ({
-  getSql: () => ({ query: databaseQuery }),
+  getSql: () => ({ query: databaseQuery, transaction: databaseTransaction }),
 }));
 
 describe("domain database operations", () => {
   beforeEach(() => {
     databaseQuery.mockReset();
+    databaseTransaction.mockReset();
   });
 
   it("uses parameterized values when creating a domain", async () => {
@@ -30,8 +31,9 @@ describe("domain database operations", () => {
     expect(databaseQuery.mock.calls[0][1]).toEqual([
       "example.com",
       "2028-02-29",
+      null,
     ]);
-    expect(databaseQuery.mock.calls[0][0]).toContain("VALUES ($1, $2::date)");
+    expect(databaseQuery.mock.calls[0][0]).toContain("VALUES ($1, $2::date, $3::uuid)");
   });
 
   it("maps duplicate-name database errors to a safe conflict response", async () => {
@@ -42,6 +44,29 @@ describe("domain database operations", () => {
       code: "DOMAIN_EXISTS",
       message: "A domain with this name already exists.",
     });
+  });
+
+  it("preserves the existing client assignment when older clients omit clientId", async () => {
+    databaseQuery.mockResolvedValueOnce([{
+      id: "2a27b9a9-85f7-42a4-9c18-f32943c06d0c", domain_name: "example.com",
+      expiration_date: "2028-02-29", created_at: "2026-10-27T12:00:00.000Z",
+      updated_at: "2026-10-27T12:00:00.000Z", client_id: "a5b3c933-ecf0-42a9-8217-0ec47a0d2a87",
+    }]);
+    await updateDomain("2a27b9a9-85f7-42a4-9c18-f32943c06d0c", "example.com", "2028-02-29");
+    expect(databaseQuery.mock.calls[0][0]).not.toContain("client_id = $4::uuid");
+    expect(databaseQuery.mock.calls[0][1]).toEqual(["2a27b9a9-85f7-42a4-9c18-f32943c06d0c", "example.com", "2028-02-29"]);
+  });
+
+  it("validates and applies an explicit client assignment", async () => {
+    const clientId = "a5b3c933-ecf0-42a9-8217-0ec47a0d2a87";
+    databaseQuery.mockResolvedValueOnce([{ id: clientId }]).mockResolvedValueOnce([{
+      id: "2a27b9a9-85f7-42a4-9c18-f32943c06d0c", domain_name: "example.com",
+      expiration_date: "2028-02-29", created_at: "2026-10-27T12:00:00.000Z",
+      updated_at: "2026-10-27T12:00:00.000Z", client_id: clientId,
+    }]);
+    const result = await updateDomain("2a27b9a9-85f7-42a4-9c18-f32943c06d0c", "example.com", "2028-02-29", clientId);
+    expect(databaseQuery.mock.calls[1][0]).toContain("client_id = $4::uuid");
+    expect(result.item.clientId).toBe(clientId);
   });
 });
 
@@ -84,6 +109,10 @@ describe("domain renewal operation", () => {
         expirationDate: "2029-02-28",
         createdAt: "2026-10-27T12:00:00.000Z",
         updatedAt: "2026-10-27T12:00:00.000Z",
+        clientId: null,
+        clientName: null,
+        credentialCount: 0,
+        renewalHistoryCount: 0,
       },
       renewal: {
         id: "a3c81d35-3e6c-4b44-8b58-9a733b419e5f",
@@ -94,6 +123,49 @@ describe("domain renewal operation", () => {
         renewedAt: "2026-10-27T12:00:00.000Z",
       },
     });
+  });
+
+  it("preserves linked credentials by unassigning the deleted domain and discloses history counts", async () => {
+    const domainId = "2a27b9a9-85f7-42a4-9c18-f32943c06d0c";
+    databaseTransaction.mockResolvedValueOnce([[{ id: domainId }], [], [], [{ snapshot_valid: 1 }], [{ id: domainId }]]);
+    await permanentlyDeleteDomain(domainId, {
+      deleteCredentials: false, expectedCredentialCount: 2, expectedRenewalHistoryCount: 3,
+    });
+
+    const statements = databaseQuery.mock.calls.map(([statement]) => String(statement));
+    expect(databaseTransaction).toHaveBeenCalledOnce();
+    expect(statements[1]).toContain("SELECT id FROM credentials WHERE domain_id = $1::uuid FOR UPDATE");
+    expect(statements[2]).toContain("SELECT id FROM renewal_history WHERE domain_id = $1::uuid FOR UPDATE");
+    expect(statements[3]).toContain("SELECT 1 / CASE WHEN");
+    expect(statements[3]).toContain("credentials WHERE domain_id = $1::uuid");
+    expect(statements[3]).toContain("renewal_history WHERE domain_id = $1::uuid");
+    expect(statements[4]).toContain("DELETE FROM domains WHERE id = $1::uuid");
+    expect(statements.some((statement) => statement.startsWith("DELETE FROM credentials"))).toBe(false);
+    expect(statements.some((statement) => statement.startsWith("DELETE FROM renewal_history"))).toBe(false);
+  });
+
+  it("deletes linked credentials only when the deletion plan explicitly requests it", async () => {
+    const domainId = "2a27b9a9-85f7-42a4-9c18-f32943c06d0c";
+    databaseTransaction.mockResolvedValueOnce([[{ id: domainId }], [], [], [{ snapshot_valid: 1 }], [], [{ id: domainId }]]);
+    await permanentlyDeleteDomain(domainId, {
+      deleteCredentials: true, expectedCredentialCount: 2, expectedRenewalHistoryCount: 3,
+    });
+
+    const statements = databaseQuery.mock.calls.map(([statement]) => String(statement));
+    expect(statements[4]).toContain("DELETE FROM credentials WHERE domain_id = $1::uuid");
+    expect(statements[5]).toContain("DELETE FROM domains WHERE id = $1::uuid");
+  });
+
+  it("rejects a stale deletion count before changing a domain", async () => {
+    const domainId = "2a27b9a9-85f7-42a4-9c18-f32943c06d0c";
+    databaseTransaction.mockRejectedValueOnce(Object.assign(new Error("division by zero"), { code: "22012" }));
+    databaseQuery.mockResolvedValue([{ id: domainId }]);
+
+    await expect(permanentlyDeleteDomain(domainId, {
+      deleteCredentials: false, expectedCredentialCount: 0, expectedRenewalHistoryCount: 0,
+    })).rejects.toMatchObject({ status: 409, code: "DOMAIN_DEPENDENCIES_CHANGED" });
+    expect(databaseTransaction).toHaveBeenCalledOnce();
+    expect(databaseQuery.mock.calls.at(-1)?.[0]).toBe("SELECT id FROM domains WHERE id = $1::uuid");
   });
 
   it("returns not found if the domain row is absent", async () => {

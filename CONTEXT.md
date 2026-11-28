@@ -12,7 +12,7 @@
 
 **Renewal** — a planning record that advances the stored expiration date by a number of whole years and records the old and new dates; it does not contact or renew a registrar account.
 
-**Authorized user** — a Vercel account that has access to the protected deployment; the application has no separate user table or password login.
+**Authorized user** — the single person who passes DomainFlow's password-only application login and the Vercel deployment gate. DomainFlow has no user table or multi-user roles.
 
 ### Avoid
 
@@ -25,4 +25,4 @@
 
 ## Seams
 
-Vercel Deployment Protection authenticates access to the UI and same-origin API routes. DomainFlow owns validation, renewal calculations, and database persistence. Neon stores dates and renewal history; the app does not register, transfer, or renew names with a registrar.
+Vercel Deployment Protection is an outer access gate. DomainFlow also checks its signed application session on API calls. The credential vault requires a separate, short-lived server-verified unlock session. Neon stores domain dates, renewal history, client metadata, and authenticated ciphertext for confidential values. DomainFlow does not register, transfer, or renew names with a registrar.

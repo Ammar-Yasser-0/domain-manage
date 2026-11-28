@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { CircleAlert, Globe2, X } from "lucide-react";
 import type { DomainInput, DomainRecord } from "../types/domain";
+import type { ClientRecord } from "../types/client";
 import {
   validateDomainName,
   validateExpirationDate,
@@ -11,6 +12,7 @@ import { Modal } from "./Modal";
 interface DomainFormDialogProps {
   mode: "add" | "edit";
   domain?: DomainRecord;
+  clients?: ClientRecord[];
   onClose: () => void;
   onSubmit: (input: DomainInput) => Promise<void>;
 }
@@ -20,6 +22,7 @@ type FieldName = "domainName" | "expirationDate";
 export function DomainFormDialog({
   mode,
   domain,
+  clients = [],
   onClose,
   onSubmit,
 }: DomainFormDialogProps) {
@@ -27,6 +30,7 @@ export function DomainFormDialog({
   const [expirationDate, setExpirationDate] = useState(
     domain?.expirationDate ?? "",
   );
+  const [clientId, setClientId] = useState(domain?.clientId ?? "");
   const [errors, setErrors] = useState<Partial<Record<FieldName, string>>>({});
   const [submitError, setSubmitError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -60,6 +64,7 @@ export function DomainFormDialog({
       await onSubmit({
         domainName: domainResult.value,
         expirationDate: dateResult.value,
+        clientId: clientId || null,
       });
     } catch (error) {
       setSubmitError(
@@ -159,6 +164,17 @@ export function DomainFormDialog({
                 Current saved date: {formatDate(domain.expirationDate)}
               </span>
             )}
+          </label>
+
+          <label className="field">
+            <span>Client <small>(optional)</small></span>
+            <select value={clientId} onChange={(event) => setClientId(event.target.value)}>
+              <option value="">Unassigned</option>
+              {clients.filter((client) => !client.archivedAt || client.id === domain?.clientId).map((client) => (
+                <option key={client.id} value={client.id}>{client.name}{client.archivedAt ? " (archived)" : ""}</option>
+              ))}
+            </select>
+            <span className="field-help">Assign this existing domain record to a client.</span>
           </label>
 
           {submitError && (

@@ -14,6 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "auth:setup": "tsx scripts/generate-auth-secrets.ts",
+    "vault:setup": "tsx scripts/generate-vault-secrets.ts",
+    "vault:rotate": "tsx scripts/rotate-vault-key.ts",
     "db:migrate": "tsx scripts/migrate.ts"
   },
   "dependencies": {

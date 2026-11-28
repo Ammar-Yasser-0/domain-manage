@@ -72,9 +72,19 @@ export function validateDomainInput(
     return date;
   }
 
+  const clientId = body.clientId;
+  if (clientId !== undefined && clientId !== null &&
+      (typeof clientId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientId))) {
+    return { ok: false, field: "clientId", message: "Choose a valid client." };
+  }
+
   return {
     ok: true,
-    value: { domainName: domain.value, expirationDate: date.value },
+    value: {
+      domainName: domain.value,
+      expirationDate: date.value,
+      ...(clientId === undefined ? {} : { clientId }),
+    },
   };
 }
 
